@@ -1,0 +1,110 @@
+{
+  "case": "whale-lion",
+  "title": "舞狮鲸娘",
+  "source": {
+    "file": "source.jpg",
+    "size": [
+      880,
+      1280
+    ],
+    "sha256_16": "d29b651797f8f0ee"
+  },
+  "flat": {
+    "file": "flat.png",
+    "size": [
+      754,
+      967
+    ],
+    "colors": [
+      "#213456",
+      "#7188AC",
+      "#F2E7D2",
+      "#FAF5F5",
+      "#FFFFFF"
+    ],
+    "color_px": {
+      "#213456": 204229,
+      "#7188AC": 148106,
+      "#F2E7D2": 189951,
+      "#FAF5F5": 2543,
+      "#FFFFFF": 184289
+    }
+  },
+  "roles": {
+    "lblue": "#7188AC",
+    "navy": "#213456",
+    "gold": "#F2E7D2",
+    "white": "#FAF5F5"
+  },
+  "height_mm": 90,
+  "board_mm": [
+    71.0,
+    91.2
+  ],
+  "board_mm2": 5156.87,
+  "layers": {
+    "board": 1,
+    "copper": 130,
+    "gold": 157,
+    "white": 58,
+    "navy": 43,
+    "lblue": 190
+  },
+  "areas_mm2": {
+    "gold": 1556.2,
+    "copper": 2868.3,
+    "navy": 1796.3,
+    "lblue": 1299.5,
+    "white": 15.0
+  },
+  "areas_basis": "shoelace(环)；keyhole 自接触环由 shapely buffer(0) 修正后取净面积（孔参与扣减）",
+  "gold_share": 0.3018,
+  "gold_share_double_sided": 0.6035,
+  "reconcile": {
+    "basis": "同一份 polys 栅格化后与平涂掩膜比（含 0.30 mm 铜内缩），dev = (矢量 - 掩膜) / 掩膜",
+    "dev_pct": {
+      "gold": -1.7,
+      "navy": -1.7,
+      "lblue": -2.0,
+      "copper": -1.4,
+      "white": -10.5
+    },
+    "note": "white 的 -10.5% 绝对差只有 1.7 mm²，来自丝印最小线宽 0.127 mm 的清理；其余四层 |dev| ≤ 2%，误差在栅格化与 0.30 mm 铜内缩的量级内。"
+  },
+  "scheme": "A",
+  "scheme_name": "哑蓝阻焊 + 沉金",
+  "provenance": {
+    "polys": "polys/A-90/polys.json",
+    "mm_per_px": 0.0946372239747634,
+    "classification": "exact-color",
+    "edge_r_mm": 0.06,
+    "board_vertices": 273
+  },
+  "eda": {
+    "project": "大肥鱼艺术板",
+    "pcb_uuid": "4bfb53aedfd2c988",
+    "fills": {
+      "1": 9,
+      "2": 9,
+      "3": 4,
+      "4": 4,
+      "5": 11,
+      "6": 11
+    },
+    "total_fills": 48,
+    "drc": 0,
+    "written": "48/48",
+    "cleared": 53
+  },
+  "fixed_defects": [
+    "旧版 _clean() 用 Polygon(ring).exterior 重建环，keyhole 单路径（外环 + 零宽射线接入的孔）在 shapely 里 invalid，buffer(0) 后只剩外轮廓，103 个孔全丢，深蓝层从 1707 mm² 膨胀到 4665 mm²；已修为 valid 环原样保留、invalid 但 buffer(0) 出 interiors 的判 keyhole 并保留原路径。",
+    "旧版 COLOR_TO_ROLE 把浅蓝 #7188AC 叫成 navy、铜层又取 gold ∪ lblue，明暗反了一次；已修回 lblue=浅蓝(有铜亮档) / navy=深蓝(无铜暗档)，铜层 = gold ∪ lblue。"
+  ],
+  "key_facts": [
+    "深蓝全出血底：主体占源图 48.4%（544829/1126400 px），四边无奶油边框，靠奶油描边灌底把角色从背景里分离。",
+    "浅蓝 #7188AC（148106 px，190 环）是有铜亮档，深蓝 #213456（204229 px，43 环）是无铜暗档——两档蓝靠“下面有没有铜”分离，不靠色差。",
+    "沉金 1556.2 mm² 占板面 30.2%（双面合算 60.4%），超嘉立创 20% 免费线，双面按整板收沉金费。",
+    "白丝印仅 #FAF5F5 2543 px（占主体 0.47%），清理后 15.0 mm² / 58 环——白色必须显式给色值，就近锚点会把它吸走。",
+    "成品 71.0 × 91.2 mm = 90mm 长边 + 两侧 0.62mm 板边余量，板框 273 折点单件，落在 ≤100×100 最便宜档。"
+  ]
+}

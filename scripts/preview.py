@@ -14,6 +14,7 @@
 """
 import argparse, os
 import numpy as np, cv2
+import cjk_io  # noqa: E402,F401  中文路径兼容：为 cv2 装上 imread/imwrite
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_CANDIDATES = [

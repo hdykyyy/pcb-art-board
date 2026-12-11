@@ -1,0 +1,31 @@
+name: examples
+
+# 标准案例回归：examples/whale-lion 是一块**已经真实写进嘉立创 EDA** 的定案板。
+# 改 make_geometry / 色板 / 层映射 / 几何清理，都必须让它继续过；过不了就是回归。
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  whale-lion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy opencv-python-headless pillow shapely pytest
+
+      - name: Regression (examples/whale-lion)
+        working-directory: ${{ github.workspace }}
+        run: python tests/test_example_whale_lion.py
+
+      - name: Pytest
+        run: python -m pytest tests/ -q

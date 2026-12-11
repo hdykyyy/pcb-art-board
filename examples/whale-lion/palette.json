@@ -1,0 +1,20 @@
+{
+  "gold": "#F2E7D2",
+  "navy": "#213456",
+  "lblue": "#7188AC",
+  "white": "#FAF5F5",
+  "background": "#FFFFFF",
+  "layer_semantics": {
+    "gold": "开窗沉金：露铜 + 沉金（GTS/GBS 开窗）。绒毛/围裙/袜/角色奶油描边，底下必须有铜。",
+    "lblue": "有铜盖油亮档：#7188AC 下垫铜（GTL/GBL）再盖哑蓝阻焊油，成亮蓝（长发）。",
+    "navy": "无铜盖油暗档：#213456 不写任何铜层，只有阻焊油，成暗蓝（狮头/裙身阴影）。",
+    "white": "丝印：GTO/GBO，四层里唯一能画白色的层（眼白/蕾丝）。",
+    "background": "背景纯白 #FFFFFF：主体之外，不属于板（subj==0）。"
+  },
+  "polys_layer_notes": {
+    "navy": "polys.json 的 navy 键装的就是 #213456 深蓝（无铜暗档），43 环。",
+    "lblue": "polys.json 的 lblue 键装的就是 #7188AC 浅蓝（有铜亮档），190 环——发丝细长，环数多是正常的。",
+    "copper": "copper = gold ∪ lblue 再内缩 0.30 mm（板边余量），写进 GTL/GBL；gold 同时进 GTS/GBS 开窗，两者本来就该重叠。",
+    "board": "board 是整块异形板框（273 折点单件），不是角色剪影。"
+  }
+}

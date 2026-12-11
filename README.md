@@ -15,6 +15,45 @@
 - **每步可验证**：面积对账（四色矢量面积 vs 掩膜面积，偏差 <5% 才算过）、EDA 内置 DRC 必须 0 条、写板后自动截图回传核对
 - **双面**：正反六层同坐标一次写完，层数对称校验
 
+## 实际案例：舞狮鲸娘（深蓝底全出血插画 → 71.0 × 91.2 mm）
+
+**源图** 880×1280 全出血深蓝底插画（四边无边框、角色 bbox 737×951）→ **成品** 71.0 × 91.2 mm 异形板、双面六层、DRC 0、图元写入 48/48。这不是概念图：图元已经真的写进嘉立创 EDA 专业版工程「大肥鱼艺术板」。
+
+| 源图 | 5 色平涂（脚本输出） | 成品模拟 |
+|---|---|---|
+| ![源图](examples/whale-lion/source.jpg) | ![5 色平涂](examples/whale-lion/flat.png) | ![成品模拟](examples/whale-lion/preview/scheme-A.png) |
+
+![EDA 画布](examples/whale-lion/preview/eda-A90.png)
+
+> 上面「成品模拟」和这张「EDA 画布」都是**成品模拟，不是实物照片**（后者为编辑器截图）——本仓库目前没有任何一块板被真正制造过。
+
+| 读数 | 实测值 |
+|---|---|
+| 板尺寸 / 板面积 | 71.0 × 91.2 mm（异形，按角色轮廓裁）/ 5156.87 mm² |
+| 层数 | 双面六层（顶层铜/开窗/丝印 + 底层同坐标） |
+| 图元 | 48 / 48 写入成功，按层 `{"1":9,"2":9,"3":4,"4":4,"5":11,"6":11}` |
+| 环数 | board 1 / copper 130 / gold 157 / white 58 / navy 43 / lblue 190 |
+| 金区占比 | 30.2%（单面金面积 1556.2 / 板面 5156.87 mm²；双面合算 60.4%，超嘉立创 20% 免费线，沉金面积大要加价） |
+| DRC | 0 条 |
+| 工艺 | 沉金 + 哑蓝阻焊 |
+
+**这个案例解决了什么**
+
+1. **深蓝底与深蓝身体同色**：`subject_mask()` 只认近白背景，深蓝底会把整图判成主体、板框退化成矩形。解法是先做**奶油描边灌底**把角色围出来（`scripts/prep_dark_bg.py`），主体才被正确抠出。
+2. **明暗按物理映射，不按角色名**：蓝板上「有铜 + 盖蓝油」比「无铜 + 盖蓝油」亮，所以浅蓝走有铜亮档（`lblue`）、深蓝走无铜暗档（`navy`）。按角色名想当然会把整张图明暗颠倒。
+3. **keyhole 环不能用 `exterior.coords` 重建**：单路径 keyhole 在 shapely 里 invalid，`buffer(0).exterior` 只留外轮廓 → 103 个孔全丢，1707 mm² 的层膨胀成 4665 mm²（几乎整块板）。判据：环面积 vs 像素掩膜面积差 >50%。
+4. **`push_cli --new-project` 在 EDA 4.1.126 上会 invoke 超时**：改成 `lceda-pro open --path` 拿新 session → `openDocument(pcb uuid)` → 再 `push_cli.py --session` 写，才通。
+
+**复现**（在本仓库目录直接跑，Python 依赖见「第二步」）：
+
+```powershell
+python scripts/prep_dark_bg.py --src examples/whale-lion/source.jpg --out examples/whale-lion/flat.png --crop
+python scripts/make_geometry.py --src examples/whale-lion/flat.png --out out/whale --height 90 --margin 0.62 --colors "gold:#F2E7D2,navy:#213456,lblue:#7188AC,white:#FFFFFF"
+python tests/test_example_whale_lion.py
+```
+
+案例数据（源图 / 平涂图 / polys.json / 三套配色预览 / metrics.json）与逐项说明见 [`examples/whale-lion/README.md`](examples/whale-lion/README.md)。
+
 ## 核心特性
 
 | 特性 | 说明 |

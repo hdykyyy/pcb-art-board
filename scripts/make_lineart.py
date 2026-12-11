@@ -15,6 +15,7 @@ import os
 import sys
 
 import cv2
+import cjk_io  # noqa: E402,F401  中文路径兼容：为 cv2 装上 imread/imwrite
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
