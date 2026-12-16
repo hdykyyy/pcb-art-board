@@ -281,6 +281,23 @@ python scripts/push_cli.py --json out/polys.json --snap out/eda_snap.png
 3. 两个数必须打印检查：**覆盖率 <97% → 有条线没进剪影**（加大 gap）；**实心度 <0.5 → 仍是镂空**（gap 不够，断口没封住）。
 4. 封口后再按 §2.2 加板边余量。封口在成品上只表现为"外圈连起来了"，通常不影响观感；只有在原图明显是要留开口的造型时，才值得回头问一句。
 
+### 2.0f 深色/全出血底：先翻底再量化（实测）
+
+背景是深色、而且背景与主体**同色系**的图（本案例 880×1280 深蓝渐变全出血，主角的深蓝狮头/裙身与背景几乎同色），"近白背景 + dev 阈值"那条路直接走不通，要先换判据再量化。
+
+1. **症状**：`subject_mask()` 只认 `min(R,G,B) > 232` 的近白背景，本图纯白只有 **0.40%** → 整幅图被判成主体，板框退化成矩形。改用"`dev > 阈值` 取最大连通域"也只抓到最亮的一条绒毛（实测 bbox **672×214**）。
+2. **正解（灌底法）**：外侧环带 → 每通道 2 次背景曲面（深蓝底带渐晕，单色减不掉）→ `dev < 45` 当**可流通区** → 从 (0,0) floodFill。奶油/浅色描边 dev 很高，把背景挡在外面；被描边围住的深色身体灌不进来，自动成为主体。实测主体 **48.37%**（544,829 px）、bbox 外扩 8px 后 **754×967**，与逐像素核对的 737×951 交叉一致。
+3. **工具**：`scripts/prep_dark_bg.py`，一条命令出白底 5 色图（主体外 `#FFFFFF`、主体内四角色色逐字节精确，下游按容差 8 匹配）：
+   ```
+   python scripts/prep_dark_bg.py --src 图.jpg --out flat.png `
+       --colors "gold:#F2E7D2,navy:#213456,lblue:#7188AC,white:#FAF5F5"
+   ```
+   `--dev-th 45` 偏差阈值 / `--ring 8` + `--ring-w 60` 环带位置与宽度 / `--corner 90` 四角排除方块 / `--pad 8` bbox 外扩 / `--despeckle 12` 去碎点下限；默认值即推荐值。默认输出整幅（主体外纯白，`make_geometry` 自己算 bbox），加 `--crop` 才按 bbox 裁切。
+4. **坑**：
+   - **背景曲面拟合的坐标必须归一化到 [-1,1]**。用像素坐标时平方项到 1e6 量级，6 参数二次曲面严重病态，实测 `dev>45` 覆盖 **98.89%**、退化成整幅主体。
+   - **5×5 中值必须在量化之前**。绒毛上有半调网点，不先去点，量化后每种颜色碎成三四百块（实测 gold 398 / white 381 个多边形，white 只剩 78 mm² 全是噪点）。
+   - **去碎点 <12px 必须做**（≈0.1 mm² @90mm 板）。不做的话这些碎块在工艺清理阶段被并回邻色，绒毛/蕾丝会糊成一块。
+
 ### 2.1 配色 + 尺寸（停点 1：全流程唯一的主动确认）
 
 这是整条流程里**唯一**需要用户主动拍板的一轮（§2.0a 停点 1）。前面 G0~G2 的量图、分色、封口、简化全部在 AI 侧跑完，一次把 **3 套配色真彩图 + 3 档尺寸**交出去，等用户挑定。另一处会占用用户的是改动后的返图确认（停点 2），那是确认而非拍板。
@@ -384,6 +401,10 @@ python scripts/push_cli.py --json out/polys.json --snap out/eda_snap.png
 
 双面图案在**同一坐标系下**一次算完再分别落到 1/2、3/4、5/6，别在 EDA 里对位（§3.10 有现成写法）。
 
+⚠ **层映射按物理，不按角色名**（2026-12-11 实测）：一块蓝板上「有铜 + 盖蓝油」比「无铜 + 盖蓝油」**亮**，所以源图的**浅色要进铜层**（亮档）、**深色走无铜档**（暗档）。按"深蓝就叫 navy、所以塞进 navy"想当然地写，整张图会明暗颠倒（2026-12-10 猫板把 copper 写成 navy，就是这一错）。
+- 铜层 = `gold ∪ lblue`（沉金下面必须有铜垫底），**不是 `navy`**。本案例逐项：奶油 `#F2E7D2` 34.9% → 沉金开窗；浅蓝长发 `#7188AC` 27.2% → 有铜亮档；深蓝 `#213456` 37.5% → 无铜暗档（不写任何层）；眼白/蕾丝 `#FAF5F5` 0.47% → 白丝印。铜面积 2868.3 mm²（55.6%），沉金 1556.2 mm²（30.2%，单面；板面 5156.87 mm²）。
+  判据补充：铜面积必须 ≈ `gold ∪ lblue` 的栅格面积，偏差应 <5%——把 copper 取成 navy 会让整张图明暗颠倒（有铜亮档/无铜暗档是物理差异，不是配色习惯）。
+
 ### 2.5 工艺合规
 
 | 项目 | 下限 | 建议 |
@@ -464,6 +485,22 @@ python make_lineart.py --src 图 --out 目录 --height 80 --style navy
 - ⚠️⚠️ **孔的绕向不能反。** EDA 固定 nonzero 填充：孔与外墙同向 → 绕数相加 → 孔被涂满。本次把 `h[::-1]` 改成 `h` 之后，金层最大多边形从 **4315.2mm²**（几乎整块板）掉到 **643.8mm²**，一块"裙子全变金色"的废板当场复原。
 - **自检判据（不用看画面）**：对每条路径算**带符号面积**（格林公式）。孔正确抵消时 `|signed|` 明显小于 `|外轮廓| + Σ|孔|`。写板前先跑这一条，能省一整轮返工。
 - **残留代价**：廊道往返会留一道 ~0.1mm 的细亮线，放大能看见，实物上极淡。要彻底没有，就别挖孔（§2.3 第 8 条的单蓝方案）。
+
+### 3.3b keyhole 环不许用 exterior 重建（2026-12-11 实测）
+
+- **现象**：把 `polys()` 产出的环丢进 `Polygon(ring)`，invalid 时 `buffer(0)` 再取 `.exterior.coords` 重建——环确实变 valid 了，但**孔全丢**。单路径 keyhole 在 shapely 眼里是 invalid 的，`buffer(0)` 之后只留外轮廓，孔（含切缝廊道）全部消失。
+- **实测**：舞狮鲸娘板 1707 mm² 的深蓝层（103 个孔）膨胀成 4665 mm²；整块板在 EDA 里被深蓝糊满，只剩板框外轮廓能看。该环点数还从 10991 掉到 464。
+- **判据（写进自检）**：逐层比「矢量净面积」与「像素掩膜面积」，偏差 >5% 就查这一步；keyhole 层尤其要看是否有某个环面积约等于整块板。
+- **正解**：
+
+```python
+g = Polygon(ring)
+if g.is_valid: keep(ring)                     # 原样，不重排
+elif any(len(p.interiors)>0 for p in buffer0(g)): keep(ring)   # keyhole 编码，孔在路径里
+else: keep(max_piece(g).exterior)             # 真自相交才重建
+```
+
+- 顺带：`polys()` 返回的 keyhole 环在 `clean_by_manufacturability()` 里是安全的（实测 1707 mm² / 10991 点原样通过），出问题的一定是**你自己写的那层重建**。
 
 ### 3.4 ⚠️ 标定必须用同一张图
 
@@ -623,6 +660,7 @@ await eda.dmt_Pcb.modifyPcbName(pcb, "ART_BOARD");
 - `createPcb()` 之后 `getPcbInfo()` 的 `parentBoardName` 是 `undefined` = 游离 PCB，对纯艺术板无所谓；要归属就得再 `dmt_Board.createBoard`。
 - `waitForDocumentReady()` **必须传 uuid 或 tabId**，不传报 `SYS_ApiError: documentUuidOrTabId 必须为非空字符串`。
 - 文档上下文随时会掉（3D 预览、切标签、上一条命令 DRC 之后都可能），**每次写板前重新 `openDocument(pcbUuid)` 最保险**，push 脚本里已内建。
+- **`--new-project` 在 4.1.126 上会 invoke 超时**（2026-12-11 实测）：`createProject → openProject → waitForReady` 卡满 300s 超时，但工程目录与 `pcb/PCB1.epcb2` 已经落盘、只是会话没加载（`getReadyState()=="notLoaded"`、`getCurrentProjectInfo()` 仍 `undefined`）。**别重跑 `--new-project`**，救法：`lceda-pro open --path <eprj3>` 拿新 sessionId → 从 `pcb/PCB1.epcb2` 的 DOCHEAD 读 PCB uuid（本案例 `4bfb53aedfd2c988`）→ `dmt_EditorControl.openDocument(<uuid>)` → 再跑 `push_cli.py --session <sid>`。之后再推同一工程不要带 `--new-project`，否则又走一遍超时路径。
 
 ### 3.10 双面：六层一起写（默认形态）
 

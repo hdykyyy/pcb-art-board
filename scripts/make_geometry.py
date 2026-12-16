@@ -24,9 +24,12 @@ import math
 import os
 
 import cv2
+import cjk_io  # noqa: E402,F401  中文路径兼容：为 cv2 装上 imread/imwrite
 import numpy as np
 
 try:
+    from shapely.geometry import LineString as SLineString
+    from shapely.geometry import Point as SPoint
     from shapely.geometry import Polygon as SPolygon
     HAS_SHAPELY = True
 except ImportError:
@@ -49,6 +52,11 @@ def parse_args():
     p.add_argument("--speck", default="auto", choices=["auto", "keep", "off"],
                    help="小色块清理策略：auto=按细节密度自适应（细节层豁免），keep=全保留，off=老行为按默认阈值全清")
     p.add_argument("--ppm", type=float, default=12.0, help="预览分辨率 px/mm")
+    p.add_argument("--geoclean", default="merge", choices=["merge", "grow", "keep"],
+                   help="矢量层工艺下限清理：merge=小件先并回最近的合格件、并不了才丢弃并记账（默认）；"
+                        "grow=把小件增宽到最小线宽后保留；keep=不清理（调试/反证用）")
+    p.add_argument("--edge-r", dest="edge_r", type=float, default=0.05,
+                   help="板框边缘圆滑半径 mm（0=关闭）。单次缓冲往返，尖角会被钉住")
     return p.parse_args()
 
 
@@ -357,6 +365,381 @@ def shoelace_mm2(p):
     return abs(float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)) / 2)
 
 
+# --------------------------------------------------------------- 工艺下限清理
+# 嘉立创公开工艺下限（写死在这里，不许为过验收调小）：
+#   min_area_mm2=0.05   单块最小面积（低于此值工厂做不出来，只会剩个残点）
+#   min_feature_mm=0.127 最小线宽/间隙（蚀刻时窄于此值会烂边）
+GEO_MIN_AREA_MM2 = 0.05
+GEO_MIN_FEATURE_MM = 0.127
+
+
+def _ring_area_mm2(ring):
+    """环的净面积 mm2。keyhole 单路径（外环 + 零宽射线接进来的孔）在 GEOS 里是
+    invalid，直接读 .area 会错；buffer(0) 先把自接触点节点化再读，
+    与 polys.json 既有面积对账（shoelace）同口径。shapely 不可用时回退 shoelace。
+    """
+    if not HAS_SHAPELY:
+        return shoelace_mm2(ring)
+    try:
+        p = SPolygon(np.asarray(ring, np.float64))
+        if not p.is_valid:
+            p = p.buffer(0)
+        if not p.is_empty and p.is_valid:
+            return float(p.area)
+    except Exception:
+        pass
+    return shoelace_mm2(ring)
+
+
+def _ring_width_mm(ring, ppm):
+    """单个环的最大内切宽度 mm = 2 * max(distanceTransform)。
+
+    为什么必须量宽度而不是只判面积：0.3mm² 但只有 0.35mm 宽的细件面积达标，
+    蚀刻照样烂边；只按面积过滤的清理抓不到它。
+    为什么 ppm 下限取 40 而不是 20：0.127mm 在 20px/mm 上只有 2.5px，
+    距离变换 ±1px 量化误差折合 ±0.05mm，判据本身会翻来覆去。
+    """
+    pts = np.asarray(ring, np.float64)
+    x0, y0 = pts[:, 0].min() - 0.05, pts[:, 1].min() - 0.05
+    x1, y1 = pts[:, 0].max() + 0.05, pts[:, 1].max() + 0.05
+    W = int(math.ceil((x1 - x0) * ppm)) + 3
+    H = int(math.ceil((y1 - y0) * ppm)) + 3
+    m = np.zeros((H, W), np.uint8)
+    px = np.stack([(pts[:, 0] - x0) * ppm + 1.0, (y1 - pts[:, 1]) * ppm + 1.0], axis=1)
+    cv2.fillPoly(m, [np.round(px).astype(np.int32)], 1)   # even-odd：keyhole 的孔自动挖掉
+    if int(m.sum()) == 0:
+        return 0.0
+    # 补 1px 零边框：若掩膜铺满整幅（没有零像素），cv2.distanceTransform 没有种子点，
+    # 会返回未初始化内存（实测出现过 1.7e37 这种脏数）
+    dt = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 5)
+    return 2.0 * float(dt.max()) / ppm
+
+
+def _poly_from_ring(ring):
+    if not HAS_SHAPELY:
+        return None
+    try:
+        p = SPolygon(np.asarray(ring, np.float64))
+        if not p.is_valid:
+            p = p.buffer(0)
+        if p.is_empty or not p.is_valid:
+            return None
+        return p
+    except Exception:
+        return None
+
+
+def _poly_parts(geom):
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom]
+    if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+        return [g for g in geom.geoms if g.geom_type == "Polygon" and g.area > 0]
+    return []
+
+
+def _keyhole_path(poly):
+    """(Multi)Polygon -> 单路径 keyhole 环（外环 + 零宽射线接进来的孔），
+    与 polys() 拼孔的方式完全一致，下游 EDA 写入不用改。
+    """
+    ext = np.asarray(poly.exterior.coords)[:, :2]
+    if len(ext) > 1 and np.allclose(ext[0], ext[-1]):
+        ext = ext[:-1]
+    ring = ext
+    for h in poly.interiors:
+        hp = np.asarray(h.coords)[:, :2]
+        if len(hp) > 1 and np.allclose(hp[0], hp[-1]):
+            hp = hp[:-1]
+        if len(hp) < 3:
+            continue
+        k = int(np.argmin(((ring - hp[0]) ** 2).sum(1)))
+        ring = np.vstack([ring[:k + 1], hp, hp[:1], ring[k:k + 1], ring[k + 1:]])
+    return ring
+
+
+def clean_by_manufacturability(rings_mm, scale_mm_per_px, min_area_mm2=GEO_MIN_AREA_MM2,
+                               min_feature_mm=GEO_MIN_FEATURE_MM, policy="merge",
+                               merge_gap_mm=0.15, ppm_floor=40.0):
+    """一层多边形按「面积 + 形态」双下限清理，返回 (new_rings, report)。
+
+    为什么两个判据都要（这是本函数的全部理由）：
+      - 只判面积：0.3mm² 但只有 0.35mm 宽的细件照样算合格，蚀刻会烂边；
+      - 只判宽度：大而薄的合法形状（一条 0.2mm 宽的长走线，面积几十 mm²）会被误杀。
+      任一条命中即不合格，report 里分开计数（dropped_area_count / dropped_shape_count）。
+
+    处置：
+      merge（默认）先把不合格件并回最近的合格件：两者相距 <= merge_gap_mm 时做
+        「闭运算桥接」（union -> buffer(+g) -> buffer(-g)）合成一条环；
+        桥接后必须包含原件的代表点，否则视为合并失败（例如件落在别人的孔里）
+        就走丢弃，避免出现「并了一下结果把件弄没了」却没人知道。
+        并不了就丢弃，并在 report['dropped'] 与一行 GEOCLEAN=DROP 里记账——
+        绝对不静默删除：丢了哪件、面积多少、多宽，永远可见。
+      grow   把小件膨胀到同时满足两个下限为止（步长 0.01mm，上限 1mm）；
+             够不到就 grow_failed 记账并原样保留。
+      keep   不动（调试/反证用）。
+
+    为什么不直接「删了事」：删掉会在成品上留一个缺角/洞，而并回=该区域归邻件，
+    物理上就是「这点铜/金跟旁边一起做出来」。
+    """
+    rings = [np.asarray(r, np.float64) for r in rings_mm]
+    ppm = max(float(ppm_floor), 1.0 / max(1e-9, float(scale_mm_per_px)))
+    report = {"policy": policy, "dropped_area_count": 0, "dropped_shape_count": 0,
+              "dropped_rings": 0, "dropped_area_mm2": 0.0, "grown": 0,
+              "min_area_mm2": float(min_area_mm2), "min_feature_mm": float(min_feature_mm),
+              "ppm": round(ppm, 3), "merge_gap_mm": float(merge_gap_mm),
+              "parts_in": len(rings), "parts_out": len(rings), "parts_bad": 0,
+              "bad_area_count": 0, "bad_shape_count": 0,
+              "merged_rings": 0, "merged_area_mm2": 0.0, "grow_failed": 0,
+              "dropped": [], "merged": []}
+    # 量测放在 keep 早退之前：keep 也要能报「这一层本来有几件不合格」，
+    # 否则反证时 keep 的 report 里 parts_bad=0，看着像没问题。
+    if rings:
+        metrics = [(_ring_area_mm2(r), _ring_width_mm(r, ppm)) for r in rings]
+        bad = [i for i, (a, w) in enumerate(metrics) if a < min_area_mm2 or w < min_feature_mm]
+    else:
+        metrics, bad = [], []
+    report["parts_bad"] = len(bad)
+    report["bad_area_count"] = sum(1 for i in bad if metrics[i][0] < min_area_mm2)
+    report["bad_shape_count"] = sum(1 for i in bad if metrics[i][1] < min_feature_mm)
+    if policy == "keep" or not rings:
+        return rings, report
+
+    if policy == "grow":
+        out = []
+        for i, r in enumerate(rings):
+            if i not in bad:
+                out.append(r)
+                continue
+            p = _poly_from_ring(r)
+            if p is None:
+                out.append(r)
+                report["grow_failed"] += 1
+                continue
+            d, done = 0.0, False
+            while d < 1.0001:
+                parts = sorted(_poly_parts(p.buffer(d, join_style=1, resolution=8)),
+                               key=lambda g: -g.area)
+                if parts:
+                    qw = _ring_width_mm(_keyhole_path(parts[0]), ppm)
+                    if float(parts[0].area) >= min_area_mm2 and qw >= min_feature_mm:
+                        out.append(_keyhole_path(parts[0]))
+                        done = True
+                        break
+                d += 0.01
+            if done:
+                report["grown"] += 1
+            else:
+                report["grow_failed"] += 1
+                out.append(r)
+    else:
+        bad_set, removed, extra = set(bad), set(), []
+        for i in bad:
+            area, wid = metrics[i]
+            gi = _poly_from_ring(rings[i])
+            best, best_gap = None, None
+            if gi is not None:
+                for j in range(len(rings)):
+                    if j == i or j in bad_set or j in removed:
+                        continue
+                    gj = _poly_from_ring(rings[j])
+                    if gj is None:
+                        continue
+                    gap = float(gi.distance(gj))
+                    if gap <= merge_gap_mm and (best_gap is None or gap < best_gap):
+                        best, best_gap = j, gap
+            merged = None
+            if best is not None:
+                try:
+                    gj = _poly_from_ring(rings[best])
+                    g = gi.union(gj).buffer(merge_gap_mm, join_style=1, resolution=8)
+                    g = g.buffer(-merge_gap_mm, join_style=1, resolution=8)
+                    parts = sorted(_poly_parts(g), key=lambda x: -x.area)
+                    if parts and parts[0].contains(gi.representative_point()):
+                        merged = parts[0]
+                        extra.extend(_keyhole_path(x) for x in parts[1:])
+                except Exception:
+                    merged = None
+            if merged is not None:
+                rings[best] = _keyhole_path(merged)
+                removed.add(i)
+                report["merged_rings"] += 1
+                report["merged_area_mm2"] += float(area)
+                report["merged"].append({"part": i, "into": best,
+                                         "gap_mm": round(float(best_gap), 4),
+                                         "area_mm2": round(float(area), 4),
+                                         "width_mm": round(float(wid), 4)})
+                continue
+            removed.add(i)
+            report["dropped_rings"] += 1
+            report["dropped_area_mm2"] += float(area)
+            if area < min_area_mm2:
+                report["dropped_area_count"] += 1
+            if wid < min_feature_mm:
+                report["dropped_shape_count"] += 1
+            report["dropped"].append({"part": i, "area_mm2": round(float(area), 4),
+                                      "width_mm": round(float(wid), 4)})
+        out = [rings[i] for i in range(len(rings)) if i not in removed]
+        out.extend(extra)
+
+    report["parts_out"] = len(out)
+    report["dropped_area_mm2"] = round(report["dropped_area_mm2"], 6)
+    report["merged_area_mm2"] = round(report["merged_area_mm2"], 6)
+    if report["dropped_rings"]:
+        print("  GEOCLEAN=DROP n=%d area=%.4fmm2 policy=%s" % (
+            report["dropped_rings"], report["dropped_area_mm2"], policy))
+    return out, report
+
+
+def _find_corners(ring, win_mm, deg):
+    """按「沿环固定弧长」取 ±win_mm 的邻点算转角，找尖角。
+
+    为什么按弧长而不是按索引：真实环在像素台阶区顶点密集、在长直边区顶点稀疏，
+    按索引取邻点会让直边上的点也被算成大转角（假角点）。
+    """
+    n = len(ring)
+    seg = np.linalg.norm(np.diff(np.vstack([ring, ring[:1]]), axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    total = float(cum[-1])
+    if total <= 4.0 * win_mm or n < 8:
+        return []
+
+    def at(idx, delta):
+        t = (float(cum[idx]) + delta) % total
+        k = max(0, min(int(np.searchsorted(cum, t, side="right") - 1), n - 1))
+        L = seg[k] if seg[k] > 1e-12 else 1e-12
+        f = (t - float(cum[k])) / L
+        return ring[k] + f * (ring[(k + 1) % n] - ring[k])
+
+    found = []
+    for i in range(n):
+        a, b, c = at(i, -win_mm), ring[i], at(i, +win_mm)
+        v1, v2 = b - a, c - b
+        n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if n1 < 1e-9 or n2 < 1e-9:
+            continue
+        cosa = float(np.dot(v1, v2) / (n1 * n2))
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, cosa))))
+        if ang >= deg:
+            found.append((ang, np.asarray(b, np.float64)))
+    found.sort(key=lambda t: -t[0])
+    kept = []
+    for ang, p in found:
+        if all(float(np.linalg.norm(p - q)) > win_mm for _, q in kept):
+            kept.append((ang, p))
+    return [p for _, p in kept]
+
+
+def edge_smooth(ring_mm, r_mm=0.05, preserve_corners=True, corner_deg=60.0,
+                corner_win_mm=0.25, simplify_mm=0.01):
+    """单条闭合环：单次缓冲往返磨掉像素阶梯，尖角钉住，返回 (new_ring, report)。
+
+    这里踩过的坑（外部参考工程实测）：buffer(r).buffer(-r) 往返做多次，每 pass 都把
+    被压成两个角点的长直边朝邻边平均，4 pass 能吃掉 5~7mm 底边 —— 板框内缩、
+    铜层露到框外、DRC 报 Board Outline to Fill。所以：
+      1. 只做一次往返（不做 passes 循环）；
+      2. preserve_corners 时先找尖角（±corner_win_mm 弧长邻点的转角 > corner_deg），
+         往返后再把尖角点插回环上（插回后必须仍是合法多边形，否则这枚角放弃）；
+      3. report['max_dev_mm'] = 新环每点到原环的最大最近距离，这是「有没有吃掉直边」
+         的量化判据（吃掉直边 -> 新点落在原环内部，距离就是吃掉的量）。
+    """
+    ring = np.asarray(ring_mm, np.float64)
+    if len(ring) > 1 and np.allclose(ring[0], ring[-1]):
+        ring = ring[:-1]
+    report = {"corners_kept": 0, "max_dev_mm": 0.0, "n_in": int(len(ring)),
+              "n_out": int(len(ring)), "r_mm": float(r_mm), "hausdorff_mm": 0.0,
+              "bbox_delta_mm": [0.0, 0.0], "area_in_mm2": 0.0, "area_out_mm2": 0.0,
+              "applied": False}
+    if len(ring) < 8 or r_mm <= 0 or not HAS_SHAPELY:
+        return ring, report
+    report["area_in_mm2"] = round(_ring_area_mm2(ring), 6)
+    p = _poly_from_ring(ring)
+    if p is None:
+        return ring, report
+    base = SLineString(np.vstack([ring, ring[:1]]))
+    corners = _find_corners(ring, corner_win_mm, corner_deg) if preserve_corners else []
+    try:
+        q = p.buffer(r_mm, join_style=1, resolution=8).buffer(-r_mm, join_style=1, resolution=8)
+        parts = sorted(_poly_parts(q), key=lambda g: -g.area)
+        if not parts:
+            return ring, report
+        q = parts[0]
+        if simplify_mm > 0:
+            sq = q.simplify(simplify_mm, preserve_topology=True)
+            if not sq.is_empty and sq.geom_type == "Polygon":
+                q = sq
+        new = _keyhole_path(q)
+    except Exception:
+        return ring, report
+    if len(new) < 4:
+        return ring, report
+    pinned = 0
+    lost = 0
+    pin_tol = max(0.005, 0.2 * float(r_mm))
+    for c in corners:
+        nl = SLineString(np.vstack([new, new[:1]]))
+        if float(nl.distance(SPoint(c))) <= pin_tol:
+            continue                      # 往返后本来就还在容差内，算保住
+        idx = int(np.argmin(((new - c) ** 2).sum(1)))
+        cand, ok = new.copy(), False
+        cand[idx] = c                     # 先试「把最近顶点吸附到角点」
+        try:
+            if SPolygon(cand).is_valid and SPolygon(cand).area > 0:
+                new, ok = cand, True
+        except Exception:
+            ok = False
+        if not ok:                        # 吸附不行再插点
+            cand = np.insert(new, idx, c, axis=0)
+            try:
+                if SPolygon(cand).is_valid and SPolygon(cand).area > 0:
+                    new, ok = cand, True
+            except Exception:
+                ok = False
+        if ok:
+            pinned += 1
+        else:
+            lost += 1
+    report["corners_found"] = int(len(corners))
+    report["corners_pinned"] = int(pinned)
+    report["corners_lost"] = int(lost)
+    report["corners_kept"] = int(len(corners) - lost)
+    report["pin_tol_mm"] = round(float(pin_tol), 6)
+    report["n_out"] = int(len(new))
+    report["applied"] = True
+    report["max_dev_mm"] = round(max(float(base.distance(SPoint(pt))) for pt in new), 6)
+    newl = SLineString(np.vstack([new, new[:1]]))
+    report["hausdorff_mm"] = round(max(report["max_dev_mm"],
+                                       max(float(newl.distance(SPoint(pt))) for pt in ring)), 6)
+    report["area_out_mm2"] = round(_ring_area_mm2(new), 6)
+    bx = (ring[:, 0].max() - ring[:, 0].min(), ring[:, 1].max() - ring[:, 1].min())
+    nx = (new[:, 0].max() - new[:, 0].min(), new[:, 1].max() - new[:, 1].min())
+    report["bbox_delta_mm"] = [round(float(nx[0] - bx[0]), 6), round(float(nx[1] - bx[1]), 6)]
+    return new, report
+
+
+def edge_smooth_layer(rings_mm, r_mm=0.05, preserve_corners=True, **kw):
+    """整层版：逐环 edge_smooth，聚合成一条可写进 meta 的 report。"""
+    out, per = [], []
+    for r in rings_mm:
+        nr, rep = edge_smooth(r, r_mm=r_mm, preserve_corners=preserve_corners, **kw)
+        out.append(nr)
+        per.append(rep)
+    agg = {"r_mm": float(r_mm), "preserve_corners": bool(preserve_corners),
+           "rings": len(per),
+           "corners_found": int(sum(p.get("corners_found", 0) for p in per)),
+           "corners_pinned": int(sum(p.get("corners_pinned", 0) for p in per)),
+           "corners_lost": int(sum(p.get("corners_lost", 0) for p in per)),
+           "corners_kept": int(sum(p["corners_kept"] for p in per)),
+           "max_dev_mm": round(max([p["max_dev_mm"] for p in per], default=0.0), 6),
+           "hausdorff_mm": round(max([p["hausdorff_mm"] for p in per], default=0.0), 6),
+           "n_in": int(sum(p["n_in"] for p in per)),
+           "n_out": int(sum(p["n_out"] for p in per)),
+           "bbox_delta_mm": [round(max([p["bbox_delta_mm"][0] for p in per], default=0.0), 6),
+                             round(max([p["bbox_delta_mm"][1] for p in per], default=0.0), 6)],
+           "per_ring": per}
+    return out, agg
+
+
 def main():
     a = parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -412,6 +795,37 @@ def main():
     white_p = polys(masks["white"], eps_mm=0.015, round_r=0.015, passes=1, lam=0.2, min_mm2=0.02, **kw)
     # navy（挖铜区）单独导出：白阻焊方案需要把它并入开窗数组做「裸基材米黄」
     navy_p = polys(masks["navy"], eps_mm=0.015, round_r=0.015, passes=1, lam=0.2, min_mm2=0.02, **kw)
+    # ---- 工艺下限清理（面积 + 形态双判据；默认 merge，不许静默删）----
+    clean_rep, layers = {}, {}
+    for nm, ps in (("copper", copper_p), ("gold", gold_p), ("white", white_p), ("navy", navy_p)):
+        layers[nm], clean_rep[nm] = clean_by_manufacturability(ps, scale, policy=a.geoclean)
+        r = clean_rep[nm]
+        print("GEOCLEAN=%s %-6s 环 %d->%d 丢弃 %d件/%.4fmm2 并回 %d件 增宽 %d件"
+              "（下限 面积%smm2 / 线宽%smm / 判定 %gpx·mm-1）"
+              % (a.geoclean, nm, r["parts_in"], r["parts_out"], r["dropped_rings"],
+                 r["dropped_area_mm2"], r["merged_rings"], r["grown"],
+                 r["min_area_mm2"], r["min_feature_mm"], r["ppm"]))
+    copper_p, gold_p, white_p, navy_p = (layers["copper"], layers["gold"],
+                                        layers["white"], layers["navy"])
+    clean_meta = {
+        "policy": a.geoclean, "min_area_mm2": GEO_MIN_AREA_MM2,
+        "min_feature_mm": GEO_MIN_FEATURE_MM, "ppm": clean_rep["copper"]["ppm"],
+        "dropped_rings": sum(clean_rep[k]["dropped_rings"] for k in clean_rep),
+        "dropped_area_mm2": round(sum(clean_rep[k]["dropped_area_mm2"] for k in clean_rep), 6),
+        "dropped_area_count": sum(clean_rep[k]["dropped_area_count"] for k in clean_rep),
+        "dropped_shape_count": sum(clean_rep[k]["dropped_shape_count"] for k in clean_rep),
+        "grown": sum(clean_rep[k]["grown"] for k in clean_rep),
+        "merged_rings": sum(clean_rep[k]["merged_rings"] for k in clean_rep),
+        "per_layer": clean_rep,
+    }
+    # ---- 板框边缘平滑：单次缓冲往返 + 尖角钉住 ----
+    board_p, edge_meta = edge_smooth_layer(board_p, r_mm=a.edge_r, preserve_corners=True)
+    print("EDGE=r%.3fmm 环 %d 尖角钉住 %d 个 最大偏移 %.4fmm 顶点 %d->%d"
+          % (edge_meta["r_mm"], edge_meta["rings"], edge_meta["corners_kept"],
+             edge_meta["max_dev_mm"], edge_meta["n_in"], edge_meta["n_out"]))
+    if clean_meta["dropped_rings"]:
+        print("GEOCLEAN=DROP 合计 n=%d area=%.4fmm2（明细见 polys.json meta.clean）"
+              % (clean_meta["dropped_rings"], clean_meta["dropped_area_mm2"]))
     print("多边形数量: 板框 %d / 铜 %d / 金 %d / 白 %d" % (
         len(board_p), len(copper_p), len(gold_p), len(white_p)))
 
@@ -426,7 +840,8 @@ def main():
                "gold": [p.tolist() for p in gold_p], "white": [p.tolist() for p in white_p],
                "navy": [p.tolist() for p in navy_p],
                "meta": {"src": a.src, "mm_per_px": scale, "height_mm": a.height,
-                        "two_blue": a.two_blue, "palette": {k: [int(x) for x in v] for k, v in pal.items()}}},
+                        "two_blue": a.two_blue, "clean": clean_meta, "edge": edge_meta,
+                        "palette": {k: [int(x) for x in v] for k, v in pal.items()}}},
               open(os.path.join(a.out, "polys.json"), "w"), default=float)
 
     ppm = a.ppm
