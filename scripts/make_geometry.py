@@ -31,6 +31,7 @@ try:
     from shapely.geometry import LineString as SLineString
     from shapely.geometry import Point as SPoint
     from shapely.geometry import Polygon as SPolygon
+    from shapely.ops import unary_union
     HAS_SHAPELY = True
 except ImportError:
     HAS_SHAPELY = False
@@ -47,17 +48,22 @@ def parse_args():
     p.add_argument("--copper-in", type=float, default=0.42, help="铜内缩 mm")
     p.add_argument("--up", type=int, default=4, help="描边前上采样倍数")
     p.add_argument("--colors", default=None, help="手动指定四色，如 gold:#B38E5D,navy:#243053,lblue:#75A1CE,white:#FFFFFF")
+    p.add_argument("--input-mode", choices=("art", "flat"), default="art",
+                   help="art=允许色阶；flat=按 --colors 指定的四色直接分层")
     p.add_argument("--single-blue", dest="two_blue", action="store_false",
                    help="单蓝模式：铜=整个剪影，不做明暗两档（最干净，无细缝）")
     p.add_argument("--speck", default="auto", choices=["auto", "keep", "off"],
-                   help="小色块清理策略：auto=按细节密度自适应（细节层豁免），keep=全保留，off=老行为按默认阈值全清")
+                   help="小色块清理策略：auto=保护成簇细节，keep=跳过栅格碎点清理，off=不豁免成簇细节")
     p.add_argument("--ppm", type=float, default=12.0, help="预览分辨率 px/mm")
     p.add_argument("--geoclean", default="merge", choices=["merge", "grow", "keep"],
                    help="矢量层工艺下限清理：merge=小件先并回最近的合格件、并不了才丢弃并记账（默认）；"
                         "grow=把小件增宽到最小线宽后保留；keep=不清理（调试/反证用）")
     p.add_argument("--edge-r", dest="edge_r", type=float, default=0.05,
                    help="板框边缘圆滑半径 mm（0=关闭）。单次缓冲往返，尖角会被钉住")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.input_mode == "flat" and not args.colors:
+        p.error("--input-mode flat 需要用 --colors 指定四色")
+    return args
 
 
 def hex2bgr(s):
@@ -85,8 +91,7 @@ def build_palette(img, subj, manual):
     px = img[subj == 1].reshape(-1, 3).astype(np.float32)
     sel = px[np.random.RandomState(0).choice(len(px), min(80000, len(px)), replace=False)]
     crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5)
-    _, _, cen = cv2.kmeans(sel, 4, None, crit, 8, cv2.KMEANS_PP_CENTERS)
-    _, lab_k, _ = cv2.kmeans(sel, 4, None, crit, 8, cv2.KMEANS_PP_CENTERS)
+    _, lab_k, cen = cv2.kmeans(sel, 4, None, crit, 8, cv2.KMEANS_PP_CENTERS)
     counts = np.bincount(lab_k.ravel(), minlength=4)
 
     lab = cv2.cvtColor(np.uint8([cen]), cv2.COLOR_BGR2LAB)[0].astype(np.float32)
@@ -129,20 +134,24 @@ def anchors(pal):
     return out
 
 
-def subject_mask(img):
+def subject_mask(img, flat=False):
     H, W = img.shape[:2]
-    near_white = (img.min(axis=2) > 232).astype(np.uint8)
+    near_white = (img.min(axis=2) >= (253 if flat else 233)).astype(np.uint8)
     bg = near_white.copy()
     ff = np.zeros((H + 2, W + 2), np.uint8)
     for s in [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)]:
         if bg[s[1], s[0]]:
             cv2.floodFill(bg, ff, s, 2)
-    bg = cv2.dilate((bg == 2).astype(np.uint8), np.ones((3, 3), np.uint8))
+    bg = (bg == 2).astype(np.uint8)
+    if not flat:
+        bg = cv2.dilate(bg, np.ones((3, 3), np.uint8))
     subj = (1 - bg).astype(np.uint8)
     n, lb, st, _ = cv2.connectedComponentsWithStats(subj, 8)
     if n <= 1:
         raise SystemExit("没找到主体，确认背景是纯白且与主体分离")
     subj = (lb == 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))).astype(np.uint8)
+    if flat:
+        return subj
     subj = cv2.morphologyEx(subj, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     inv = (1 - subj).astype(np.uint8)
     t = inv.copy()
@@ -151,89 +160,89 @@ def subject_mask(img):
     return subj | ((inv == 1) & (t != 2)).astype(np.uint8)
 
 
-def speck_detail_flags(cls, subj, scale, min_area_mm2=0.02, keep_diag_mm=1.0):
-    """每层判定是否为「细节层」：按聚集度区分细节装饰与噪点。
+def classify_pixels(img, subj, palette, mode):
+    """保留纯色像素，用相对两侧的实际颜色判定窄的过渡色边。"""
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    bgr = np.asarray([palette[role] for role in ROLES], np.float32)
+    shades = (list(palette.items()) if mode == "flat" else anchors(palette))
+    anchor_lab = cv2.cvtColor(
+        np.uint8([[color for _, color in shades]]), cv2.COLOR_BGR2LAB
+    )[0].astype(np.float32)
+    best = np.full(subj.shape, np.inf, np.float32)
+    labels = np.zeros(subj.shape, np.uint8)
+    for (role, color), anchor in zip(shades, anchor_lab):
+        distance = (np.sum((img - np.asarray(color, np.float32)) ** 2, axis=2)
+                    if mode == "flat" else np.sum((lab - anchor) ** 2, axis=2))
+        better = distance < best
+        labels[better] = ROLES.index(role)
+        best[better] = distance[better]
 
-    会触发清理的小块（面积<min_area 且对角<keep_diag）里，
-    「1mm 半径内有同类同伴」的视为有意细节（星尘、珠链、碎金是成簇的），
-    孤立散点视为噪点。有同伴的小块面积占比 >=0.02% 即细节层。
-    面积/数量占比都不行：大色块图上撒几十个噪点数量占比照样很高，
-    成簇细节的面积占比又往往 <0.05%，只有聚集度能把两者分开。
-    """
-    flags = {}
-    for role in ROLES:
-        i = ROLES.index(role) + 1
-        m = ((cls == i) & (subj == 1)).astype(np.uint8)
-        n, lb, st, _ = cv2.connectedComponentsWithStats(m, 8)
-        small = []
-        for k in range(1, n):
-            a = st[k, cv2.CC_STAT_AREA]
-            if a * scale * scale >= min_area_mm2:
-                continue
-            w, h = st[k, cv2.CC_STAT_WIDTH], st[k, cv2.CC_STAT_HEIGHT]
-            if math.hypot(w, h) * scale >= keep_diag_mm:
-                continue
-            small.append((st[k, cv2.CC_STAT_LEFT] + w / 2.0,
-                          st[k, cv2.CC_STAT_TOP] + h / 2.0, float(a)))
-        if len(small) < 3:
-            flags[role] = False
-            continue
-        pts = np.array([[s[0], s[1]] for s in small])
-        dd = np.sqrt(((pts[:, None, :] - pts[None, :, :]) ** 2).sum(axis=2))
-        buddies = (dd <= (1.0 / scale)).sum(axis=1) - 1      # 1mm 半径内同伴数
-        detail_area = sum(a for s, b in zip(small, buddies) if b >= 1)
-        flags[role] = detail_area / max(1.0, float(m.sum())) >= 0.0002
-    return flags
+    rgb_error = np.sum((img - bgr[labels]) ** 2, axis=2)
+    changes = np.zeros(subj.shape, bool)
+    out = labels.copy()
+    padded = np.pad(labels, 1)
+    valid = np.pad(subj != 0, 1)
+    height, width = subj.shape
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        a = np.s_[1-dy:1-dy+height, 1-dx:1-dx+width]
+        b = np.s_[1+dy:1+dy+height, 1+dx:1+dx+width]
+        left, right = padded[a], padded[b]
+        candidates = ((subj != 0) & valid[a] & valid[b] & (rgb_error > 8**2)
+                      & (left != right) & (labels != left) & (labels != right) & ~changes)
+        values = img[candidates].astype(np.float32)
+        c0, c1 = bgr[left[candidates]], bgr[right[candidates]]
+        direction = c1 - c0
+        magnitude = np.sum(direction ** 2, axis=1)
+        position = np.sum((values - c0) * direction, axis=1) / np.maximum(magnitude, 1)
+        residual = values - (c0 + position[:, None] * direction)
+        fringe = (position > 0.1) & (position < 0.9) & (np.sum(residual**2, axis=1) <= 12**2)
+        ys, xs = np.where(candidates)
+        ys, xs = ys[fringe], xs[fringe]
+        out[ys, xs] = np.where(position[fringe] <= 0.5, left[ys, xs], right[ys, xs])
+        changes[ys, xs] = True
+    return out, {
+        "antialias_pixels": int(changes.sum()),
+        "off_palette_ratio": float(np.count_nonzero((rgb_error > 35**2) & (subj != 0))
+                                   / np.count_nonzero(subj)),
+    }
 
 
 def merge_specks(cls, subj, scale, policy="auto", min_area_mm2=0.02, keep_diag_mm=1.0):
-    """把过小色块并回周边主导色（不直接删、不留洞）；细长线保留。
-
-    - 面积阈值按物理尺寸换算：同一张图换分辨率，清理结果不漂移
-      （外部开源工程实测：固定像素阈值让同图不同分辨率分色差 79%）
-    - 细长块（bbox 对角 >= keep_diag_mm）免删：蕾丝边、睫毛、白挑染都是
-      细长条，按面积过滤会整条消失
-    - policy=auto：细节层（1mm 内有同伴的小块面积占比 >=0.02%）整层豁免，
-      其余层走默认阈值清零星噪点
-    - policy=keep：完全不清；policy=off：所有层走默认阈值（老行为）
-    - 每个小块的替换色 = 邻域像素投票最多的角色（无邻色时才保持原样）
-    """
-    detail = {}
-    if policy == "auto":
-        detail = speck_detail_flags(cls, subj, scale, min_area_mm2, keep_diag_mm)
-        names = [r for r in ROLES if detail.get(r)]
-        print("碎片清理: auto —— 细节层 %s 全保留，其余层按默认阈值清理" % (names if names else "无"))
-    elif policy == "keep":
-        print("碎片清理: keep —— 全部保留，不清任何小色块")
-    else:
-        print("碎片清理: off —— 所有层按默认阈值 %gmm²/%gmm 清理" % (min_area_mm2, keep_diag_mm))
+    """按连通块过滤。整个颜色层中的孤立碎点仍会被单独清理。"""
+    if policy == "keep":
+        return cls.copy()
 
     out = cls.copy()
-    for role in ROLES:
-        i = ROLES.index(role) + 1
-        m = ((cls == i) & (subj == 1)).astype(np.uint8)
-        n, lb, st, _ = cv2.connectedComponentsWithStats(m, 8)
-        if policy == "keep" or (policy == "auto" and detail.get(role)):
-            continue
-        ma, kd = min_area_mm2, keep_diag_mm
-        for k in range(1, n):
-            area_mm2 = st[k, cv2.CC_STAT_AREA] * scale * scale
-            if area_mm2 >= ma:
+    for label in range(len(ROLES)):
+        mask = ((cls == label) & (subj != 0)).astype(np.uint8)
+        n, regions, stats, centers = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        small = [k for k in range(1, n)
+                 if stats[k, cv2.CC_STAT_AREA] * scale**2 < min_area_mm2
+                 and math.hypot(*stats[k, 2:4]) * scale < keep_diag_mm]
+
+        buddies = set()
+        if policy == "auto":
+            cells = {}
+            for k in small:
+                x, y = centers[k] * scale
+                column, row = math.floor(x), math.floor(y)
+                for i in range(column - 1, column + 2):
+                    for j in range(row - 1, row + 2):
+                        for other, ox, oy in cells.get((i, j), ()):
+                            if (x - ox)**2 + (y - oy)**2 <= 1.0:
+                                buddies.update((k, other))
+                cells.setdefault((column, row), []).append((k, x, y))
+
+        for k in small:
+            if k in buddies:
                 continue
-            w, h = st[k, cv2.CC_STAT_WIDTH], st[k, cv2.CC_STAT_HEIGHT]
-            if math.hypot(w, h) * scale >= kd:
-                continue
-            x, y = st[k, cv2.CC_STAT_LEFT], st[k, cv2.CC_STAT_TOP]
-            x0, y0 = max(0, x - 1), max(0, y - 1)
-            x1, y1 = min(cls.shape[1], x + w + 1), min(cls.shape[0], y + h + 1)
-            blk = (lb[y0:y1, x0:x1] == k)
-            nb = cv2.dilate(blk.astype(np.uint8), np.ones((3, 3), np.uint8)) & (blk == 0)
-            neigh = cls[y0:y1, x0:x1][nb == 1]
-            if neigh.size == 0:
-                continue
-            votes = np.bincount(neigh.ravel(), minlength=5)
-            repl = int(votes.argmax())
-            out[y0:y1, x0:x1][blk] = repl
+            x, y, width, height = stats[k, :4]
+            window = np.s_[max(0, y - 1):y + height + 1, max(0, x - 1):x + width + 1]
+            block = regions[window] == k
+            boundary = cv2.dilate(block.astype(np.uint8), np.ones((3, 3), np.uint8))
+            neighbors = cls[window][(boundary != 0) & ~block & (subj[window] != 0)]
+            if neighbors.size:
+                out[window][block] = np.bincount(neighbors, minlength=len(ROLES)).argmax()
     return out
 
 
@@ -740,17 +749,58 @@ def edge_smooth_layer(rings_mm, r_mm=0.05, preserve_corners=True, **kw):
     return out, agg
 
 
+def reinforce_silk_strokes(rings, board, windows, scale):
+    """在板内为孤立细长丝印补宽，保留相邻笔画和露铜间的空隙。"""
+    if not HAS_SHAPELY:
+        return rings, 0
+    ppm = max(80.0, 1.0 / scale)
+    candidates = []
+    for index, ring in enumerate(rings):
+        if math.hypot(*np.ptp(ring, axis=0)) < 1.0:
+            continue
+        if _ring_width_mm(ring, ppm) >= GEO_MIN_FEATURE_MM:
+            continue
+        shape = _poly_from_ring(ring)
+        if shape is not None and shape.geom_type == "Polygon" and not shape.interiors:
+            candidates.append((index, shape))
+    if not candidates:
+        return rings, 0
+    board_parts = [shape for ring in board if (shape := _poly_from_ring(ring)) is not None]
+    openings = [shape for ring in windows if (shape := _poly_from_ring(ring)) is not None]
+    allowed = unary_union(board_parts).buffer(-0.05).difference(unary_union(openings).buffer(0.05))
+    shapes = [_poly_from_ring(ring) for ring in rings]
+    result = list(rings)
+    adjusted = 0
+    for index, shape in candidates:
+        width = _ring_width_mm(rings[index], ppm)
+        grown = shape.buffer((GEO_MIN_FEATURE_MM - width) / 2 + 1 / ppm, join_style=1)
+        if grown.area >= GEO_MIN_AREA_MM2 and allowed.covers(grown) and not any(
+            other is not None and j != index and grown.distance(other) < 0.05
+            for j, other in enumerate(shapes)
+        ):
+            result[index] = _keyhole_path(grown)
+            shapes[index] = grown
+            adjusted += 1
+    return result, adjusted
+
+
 def main():
     a = parse_args()
-    os.makedirs(a.out, exist_ok=True)
-    img = cv2.imread(a.src)
-    if img is None:
+    raw = cv2.imread(a.src, cv2.IMREAD_UNCHANGED)
+    if raw is None:
         raise SystemExit("读不到图片: %s" % a.src)
-    H, W = img.shape[:2]
-    lab_img = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    if raw.dtype == np.uint16:
+        raw = (raw >> 8).astype(np.uint8)
+    alpha = raw[:, :, 3] if raw.ndim == 3 and raw.shape[2] == 4 else None
+    img = (cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR) if raw.ndim == 2
+           else np.ascontiguousarray(raw[:, :, :3]))
 
-    subj = subject_mask(img)
+    subj = ((alpha > 127).astype(np.uint8) if alpha is not None and np.any(alpha < 128)
+            else subject_mask(img, flat=a.input_mode == "flat"))
     ys, xs = np.where(subj == 1)
+    if not len(xs):
+        raise SystemExit("没找到主体：检查透明度或背景")
+    os.makedirs(a.out, exist_ok=True)
     x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
     scale = a.height / max(x1 - x0 + 1, y1 - y0 + 1)      # mm/px
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
@@ -760,18 +810,12 @@ def main():
     pal, how = build_palette(img, subj, a.colors)
     print("调色板(%s): %s" % (how, {k: "#%02X%02X%02X" % (v[2], v[1], v[0]) for k, v in pal.items()}))
 
-    anch = anchors(pal)
-    anch_lab = np.array([cv2.cvtColor(np.uint8([[c]]), cv2.COLOR_BGR2LAB)[0, 0] for _, c in anch], np.float32)
-    anch_role = np.array([ROLES.index(r) for r, _ in anch], np.int32)
-    flat = lab_img.reshape(-1, 3)
-    d = ((flat[:, None, :] - anch_lab[None, :, :]) ** 2).sum(axis=2)
-    cls = anch_role[d.argmin(axis=1)].reshape(H, W).astype(np.uint8)
-    cls = cv2.medianBlur(cls, 3)
-    cls[subj == 0] = 0
-
-    # 碎片清理：物理尺寸阈值 + 并回邻色（不做 MORPH_OPEN，避免截断细线）
-    # --speck auto 按细节密度自适应：细节层豁免、大色块层照清噪点
-    cls = merge_specks(cls, subj, scale, policy=a.speck)
+    labels, separation = classify_pixels(img, subj, pal, a.input_mode)
+    cls = merge_specks(labels, subj, scale, policy=a.speck)
+    separation["speck_pixels"] = int(np.count_nonzero((labels != cls) & (subj != 0)))
+    print("分色 %s | 偏离色板 %.1f%% | 过渡边归色 %d px | 碎点归色 %d px"
+          % (a.input_mode, 100 * separation["off_palette_ratio"],
+             separation["antialias_pixels"], separation["speck_pixels"]))
     masks = {r: ((cls == i) & (subj == 1)).astype(np.uint8) for i, r in enumerate(ROLES)}
     print("四色面积 mm2:", {k: round(float(v.sum()) * scale ** 2, 1) for k, v in masks.items()})
     if HAS_SHAPELY:
@@ -792,12 +836,16 @@ def main():
     board_p = polys(board_mask, eps_mm=0.05, round_r=0.03, passes=4, lam=0.3, min_mm2=1.0, **kw)
     copper_p = polys(copper_mask, eps_mm=0.02, round_r=0.02, passes=2, lam=0.25, min_mm2=0.15, **kw)
     gold_p = polys(masks["gold"], eps_mm=0.012, round_r=0.015, passes=1, lam=0.2, min_mm2=0.02, **kw)
-    white_p = polys(masks["white"], eps_mm=0.015, round_r=0.015, passes=1, lam=0.2, min_mm2=0.02, **kw)
+    white_p = polys(masks["white"], eps_mm=0.015, round_r=0.015, passes=1, lam=0.2, min_mm2=0.005, **kw)
     # navy（挖铜区）单独导出：白阻焊方案需要把它并入开窗数组做「裸基材米黄」
     navy_p = polys(masks["navy"], eps_mm=0.015, round_r=0.015, passes=1, lam=0.2, min_mm2=0.02, **kw)
     # ---- 工艺下限清理（面积 + 形态双判据；默认 merge，不许静默删）----
     clean_rep, layers = {}, {}
+    board_p, edge_meta = edge_smooth_layer(board_p, r_mm=a.edge_r, preserve_corners=True)
+    silk_adjusted = 0
     for nm, ps in (("copper", copper_p), ("gold", gold_p), ("white", white_p), ("navy", navy_p)):
+        if nm == "white" and a.geoclean == "merge":
+            ps, silk_adjusted = reinforce_silk_strokes(ps, board_p, layers["gold"], scale)
         layers[nm], clean_rep[nm] = clean_by_manufacturability(ps, scale, policy=a.geoclean)
         r = clean_rep[nm]
         print("GEOCLEAN=%s %-6s 环 %d->%d 丢弃 %d件/%.4fmm2 并回 %d件 增宽 %d件"
@@ -809,6 +857,7 @@ def main():
                                         layers["white"], layers["navy"])
     clean_meta = {
         "policy": a.geoclean, "min_area_mm2": GEO_MIN_AREA_MM2,
+        "silk_strokes_reinforced": silk_adjusted,
         "min_feature_mm": GEO_MIN_FEATURE_MM, "ppm": clean_rep["copper"]["ppm"],
         "dropped_rings": sum(clean_rep[k]["dropped_rings"] for k in clean_rep),
         "dropped_area_mm2": round(sum(clean_rep[k]["dropped_area_mm2"] for k in clean_rep), 6),
@@ -819,7 +868,6 @@ def main():
         "per_layer": clean_rep,
     }
     # ---- 板框边缘平滑：单次缓冲往返 + 尖角钉住 ----
-    board_p, edge_meta = edge_smooth_layer(board_p, r_mm=a.edge_r, preserve_corners=True)
     print("EDGE=r%.3fmm 环 %d 尖角钉住 %d 个 最大偏移 %.4fmm 顶点 %d->%d"
           % (edge_meta["r_mm"], edge_meta["rings"], edge_meta["corners_kept"],
              edge_meta["max_dev_mm"], edge_meta["n_in"], edge_meta["n_out"]))
@@ -831,15 +879,20 @@ def main():
 
     for name, ps, ref in (("copper", copper_p, int(copper_mask.sum()) * scale ** 2),
                           ("gold", gold_p, masks["gold"].sum() * scale ** 2),
-                          ("white", white_p, masks["white"].sum() * scale ** 2)):
+                          ("white", white_p, masks["white"].sum() * scale ** 2),
+                          ("navy", navy_p, masks["navy"].sum() * scale ** 2)):
         got = sum(shoelace_mm2(p) for p in ps)
-        if ref > 1:
+        separation[name] = {"mask_mm2": float(ref), "vector_mm2": float(got),
+                            "retained_ratio": float(got / ref) if ref else None}
+        if ref > 0:
             print("  面积对账 %-6s 矢量 %.1f / 掩膜 %.1f mm2 （%.1f%%）" % (name, got, ref, 100 * got / ref))
 
     json.dump({"board": [p.tolist() for p in board_p], "copper": [p.tolist() for p in copper_p],
                "gold": [p.tolist() for p in gold_p], "white": [p.tolist() for p in white_p],
                "navy": [p.tolist() for p in navy_p],
                "meta": {"src": a.src, "mm_per_px": scale, "height_mm": a.height,
+                        "separation": separation,
+                        "geometry_args": {k: v for k, v in vars(a).items() if k != "out"},
                         "two_blue": a.two_blue, "clean": clean_meta, "edge": edge_meta,
                         "palette": {k: [int(x) for x in v] for k, v in pal.items()}}},
               open(os.path.join(a.out, "polys.json"), "w"), default=float)

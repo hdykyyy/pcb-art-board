@@ -130,7 +130,7 @@ Copy-Item -LiteralPath $src -Destination $dst2 -Recurse -Force
 2. 重启客户端（技能列表在启动时扫描，不重启不会出现）
 3. 客户端技能列表里出现 `pcb-art-board`
 
-**更新仓库之后要重新复制一次**（skills 目录里的是副本，不是软链）：
+**通过 Git 或旧版手动安装的副本**按原路径复制更新。需要自动更新时，安装 [正式发布的技能 ZIP](https://github.com/hdykyyy/pcb-art-board/releases/latest)，完整保留 ZIP 根目录下的隐藏清单。
 
 ```powershell
 Copy-Item -LiteralPath $src\* -Destination $dst -Recurse -Force
@@ -309,6 +309,11 @@ python scripts/probe_fills.py --json out/polys.json
 本项目在矢量几何打磨上借鉴了开源工程 **[anime-pcb-charm](https://gitee.com/xuelianer1218/anime-pcb-charm)**（作者 xuelianer1218）的思路：亚像素圆滑、物理阈值抗碎片、自动分色两簇门槛、金区 20% 免费券提示等。仅借鉴思路，代码为独立自研重写。感谢作者的开源分享。
 
 ## 更新维护
+
+正式发布包通过 GitHub Release 分发。将 `pcb-art-board.zip` 解压到客户端的 `skills/pcb-art-board`，保留隐藏清单。下次调用技能时检查新版，默认每天最多检查一次。可以用 `python scripts/self_update.py --check` 查看版本、用 `--now` 立即升级，或用 `PCB_ART_BOARD_SELF_UPDATE=off` 关闭自动更新。
+
+改动先进入主分支。发布时递增 `VERSION` 并推送同版本的 `vX.Y.Z` 标签，GitHub Actions 通过回归后才打包并发布。更新会校验正式发布的 SHA-256 和文件清单，保留上一版备份。本地改过的技能文件会阻止覆盖。
+
 
 仓库目录即 skill 源目录。改完提交推送：
 
